@@ -62,7 +62,8 @@ jobs:
               return result["markdown"]
 
           def update_book(book):
-              link = book["properties"]["微信读书"]["url"]
+              book = notion("GET", f"pages/{book['id']}")
+              link = book["properties"].get("微信读书", {}).get("url")
               if not link:
                   return "skipped"
               match = re.fullmatch(r"https://weread\.qq\.com/web/reader/([a-zA-Z0-9]+)(?:[/?#].*)?", link)
