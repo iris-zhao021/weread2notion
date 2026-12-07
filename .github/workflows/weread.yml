@@ -47,12 +47,13 @@ jobs:
                   },
                   method=method,
               )
+              operation = path.split("/")[0] + (" markdown" if path.endswith("/markdown") else " metadata")
               try:
                   with urlopen(request, timeout=30) as response:
                       return json.load(response)
               except HTTPError as error:
                   code = json.load(error).get("code", "unknown_error")
-                  raise SystemExit(f"Notion {method} failed: {error.code} ({code})") from None
+                  raise SystemExit(f"Notion {method} ({operation}) failed: {error.code} ({code})") from None
 
           def read_markdown(path):
               result = notion("GET", path)
