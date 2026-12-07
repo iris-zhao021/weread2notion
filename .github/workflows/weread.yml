@@ -27,7 +27,7 @@ jobs:
         env:
           NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
           NOTION_DATA_SOURCE_ID: ${{ secrets.NOTION_DATA_SOURCE_ID }}
-          NOTION_BOOK_DETAIL_PAGE_ID: ${{ secrets.NOTION_BOOK_DETAIL_PAGE_ID }}
+          NOTION_READING_LIST_DATA_SOURCE_ID: ${{ secrets.NOTION_READING_LIST_DATA_SOURCE_ID }}
         run: |
           python - <<'PY'
           import json
@@ -61,42 +61,67 @@ jobs:
                   raise SystemExit("Notion returned incomplete page content.")
               return result["markdown"]
 
-          target = os.environ["NOTION_BOOK_DETAIL_PAGE_ID"]
-          target_path = f"pages/{target}/markdown"
-          source = os.environ["NOTION_DATA_SOURCE_ID"]
-          book = notion("GET", f"pages/{target}")
-          link = book["properties"]["微信读书"]["url"]
-          if not link:
-              raise SystemExit("The book detail page needs a WeRead link.")
-          matches = notion("POST", f"data_sources/{source}/query", {
-              "filter": {"property": "链接", "url": {"equals": link}},
-              "page_size": 2,
-          })["results"]
-          if not matches:
-              print("No synced WeRead notes for this book yet.")
-              raise SystemExit(0)
-          if len(matches) != 1:
-              raise SystemExit("Multiple synced records match this book.")
+          def update_book(book):
+              link = book["properties"]["微信读书"]["url"]
+              if not link:
+                  return "skipped"
+              match = re.fullmatch(r"https://weread\.qq\.com/web/reader/([a-zA-Z0-9]+)(?:[/?#].*)?", link)
+              if not match:
+                  return "skipped"
+              link = f"https://weread.qq.com/web/reader/{match[1]}"
+              source = os.environ["NOTION_DATA_SOURCE_ID"]
+              matches = notion("POST", f"data_sources/{source}/query", {
+                  "filter": {"property": "链接", "url": {"equals": link}},
+                  "page_size": 2,
+              })["results"]
+              if not matches:
+                  return "skipped"
+              if len(matches) != 1:
+                  raise SystemExit("Multiple synced records match one book.")
 
-          excerpt = read_markdown(f"pages/{matches[0]['id']}/markdown").strip()
-          if not excerpt:
-              raise SystemExit("The synced record has no readable notes.")
-          excerpt = re.sub(r"^#{1,2} ", "### ", excerpt, flags=re.MULTILINE)
-          heading = "## 微信读书笔记"
-          end = "微信读书同步区结束"
-          if end in excerpt:
-              raise SystemExit("The imported notes contain the section boundary.")
-          current = read_markdown(target_path)
-          sections = re.findall(rf"(?ms)^{re.escape(heading)}\n.*?^{re.escape(end)}(?=\n|$)", current)
-          if len(sections) != 1 or current.count(heading) != 1 or current.count(end) != 1:
-              raise SystemExit("Could not uniquely identify the WeRead section.")
-          updated = f"{heading}\n\n{excerpt}\n\n{end}"
-          if sections[0] == updated:
-              print("Book detail notes are already current.")
-          else:
-              notion("PATCH", target_path, {
+              excerpt = read_markdown(f"pages/{matches[0]['id']}/markdown").strip()
+              if not excerpt:
+                  return "skipped"
+              excerpt = re.sub(r"^#{1,2} ", "### ", excerpt, flags=re.MULTILINE)
+              heading = "## 微信读书笔记"
+              end = "微信读书同步区结束"
+              if heading in excerpt or end in excerpt:
+                  raise SystemExit("Imported notes contain a section boundary.")
+              updated = f"{heading}\n\n{excerpt}\n\n{end}"
+              path = f"pages/{book['id']}/markdown"
+              current = read_markdown(path)
+              if heading not in current and end not in current:
+                  notion("PATCH", path, {
+                      "type": "insert_content",
+                      "insert_content": {"content": updated, "position": {"type": "end"}},
+                  })
+                  return "created"
+              sections = re.findall(rf"(?ms)^{re.escape(heading)}\n.*?^{re.escape(end)}(?=\n|$)", current)
+              if len(sections) != 1 or current.count(heading) != 1 or current.count(end) != 1:
+                  raise SystemExit("Could not uniquely identify a WeRead section.")
+              if sections[0] == updated:
+                  return "current"
+              notion("PATCH", path, {
                   "type": "update_content",
                   "update_content": {"content_updates": [{"old_str": sections[0], "new_str": updated}]},
               })
-              print("Updated book detail notes.")
+              return "updated"
+
+          reading_list = os.environ["NOTION_READING_LIST_DATA_SOURCE_ID"]
+          query = {"filter": {"property": "微信读书", "url": {"is_not_empty": True}}}
+          counts = dict.fromkeys(("created", "updated", "current", "skipped", "failed"), 0)
+          while True:
+              page = notion("POST", f"data_sources/{reading_list}/query", query)
+              for book in page["results"]:
+                  try:
+                      counts[update_book(book)] += 1
+                  except SystemExit as error:
+                      print(error)
+                      counts["failed"] += 1
+              if not page["has_more"]:
+                  break
+              query["start_cursor"] = page["next_cursor"]
+          print("Book detail sync:", counts)
+          if counts["failed"]:
+              raise SystemExit("One or more book details could not be synced.")
           PY
