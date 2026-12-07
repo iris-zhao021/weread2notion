@@ -5,6 +5,9 @@ on:
   schedule:
     - cron: "0 0 * * *"
 
+concurrency:
+  group: weread-sync
+
 jobs:
   sync:
     name: Sync
@@ -20,3 +23,79 @@ jobs:
           notion-page: ${{ secrets.NOTION_PAGE }}
           notion-database-id: ${{ secrets.NOTION_DATABASE_ID }}
           notion-data-source-id: ${{ secrets.NOTION_DATA_SOURCE_ID }}
+      - name: Update book detail notes
+        env:
+          NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
+          NOTION_DATA_SOURCE_ID: ${{ secrets.NOTION_DATA_SOURCE_ID }}
+          NOTION_BOOK_DETAIL_PAGE_ID: ${{ secrets.NOTION_BOOK_DETAIL_PAGE_ID }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import re
+          from urllib.error import HTTPError
+          from urllib.request import Request, urlopen
+
+          def notion(method, path, payload=None):
+              request = Request(
+                  f"https://api.notion.com/v1/{path}",
+                  data=json.dumps(payload).encode() if payload is not None else None,
+                  headers={
+                      "Authorization": f"Bearer {os.environ['NOTION_TOKEN']}",
+                      "Notion-Version": "2026-12-01",
+                      "Content-Type": "application/json",
+                  },
+                  method=method,
+              )
+              try:
+                  with urlopen(request, timeout=30) as response:
+                      return json.load(response)
+              except HTTPError as error:
+                  code = json.load(error).get("code", "unknown_error")
+                  raise SystemExit(f"Notion {method} failed: {error.code} ({code})") from None
+
+          def read_markdown(path):
+              result = notion("GET", path)
+              if result.get("truncated") or result.get("unknown_block_ids"):
+                  raise SystemExit("Notion returned incomplete page content.")
+              return result["markdown"]
+
+          target = os.environ["NOTION_BOOK_DETAIL_PAGE_ID"]
+          target_path = f"pages/{target}/markdown"
+          source = os.environ["NOTION_DATA_SOURCE_ID"]
+          book = notion("GET", f"pages/{target}")
+          link = book["properties"]["微信读书"]["url"]
+          if not link:
+              raise SystemExit("The book detail page needs a WeRead link.")
+          matches = notion("POST", f"data_sources/{source}/query", {
+              "filter": {"property": "链接", "url": {"equals": link}},
+              "page_size": 2,
+          })["results"]
+          if not matches:
+              print("No synced WeRead notes for this book yet.")
+              raise SystemExit(0)
+          if len(matches) != 1:
+              raise SystemExit("Multiple synced records match this book.")
+
+          excerpt = read_markdown(f"pages/{matches[0]['id']}/markdown").strip()
+          if not excerpt:
+              raise SystemExit("The synced record has no readable notes.")
+          excerpt = re.sub(r"^#{1,2} ", "### ", excerpt, flags=re.MULTILINE)
+          heading = "## 微信读书笔记"
+          end = "微信读书同步区结束"
+          if end in excerpt:
+              raise SystemExit("The imported notes contain the section boundary.")
+          current = read_markdown(target_path)
+          sections = re.findall(rf"(?ms)^{re.escape(heading)}\n.*?^{re.escape(end)}(?=\n|$)", current)
+          if len(sections) != 1 or current.count(heading) != 1 or current.count(end) != 1:
+              raise SystemExit("Could not uniquely identify the WeRead section.")
+          updated = f"{heading}\n\n{excerpt}\n\n{end}"
+          if sections[0] == updated:
+              print("Book detail notes are already current.")
+          else:
+              notion("PATCH", target_path, {
+                  "type": "update_content",
+                  "update_content": {"content_updates": [{"old_str": sections[0], "new_str": updated}]},
+              })
+              print("Updated book detail notes.")
+          PY
