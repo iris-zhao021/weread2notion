@@ -34,6 +34,7 @@ jobs:
           import json
           import os
           import re
+          from html import unescape
           from datetime import datetime
           from zoneinfo import ZoneInfo
           from urllib.error import HTTPError
@@ -108,6 +109,46 @@ jobs:
           }
           progress_count = 0
 
+          def one_sentence(intro):
+              text = ' '.join(unescape(re.sub(r'<[^>]+>', ' ', intro)).split())
+              sentences = re.split(r'(?<=[。！？!?])|(?<=\.)\s+', text)
+              sentence = next((part.strip() for part in sentences if part.strip()), '')
+              if len(sentence) > 120:
+                  clause_end = max(sentence.rfind(mark, 0, 120) for mark in '，；、,:')
+                  if clause_end >= 45:
+                      sentence = sentence[:clause_end]
+                  else:
+                      sentence = sentence[:119].rstrip() + '…'
+              if sentence and sentence[-1] not in '。！？.!?…':
+                  sentence += '。'
+              return sentence
+
+          def fill_book_metadata(book, book_id):
+              properties = book['properties']
+              fields = ('作者', '一句话简介')
+              empty = [field for field in fields if not any(
+                  fragment.get('plain_text', '').strip()
+                  for fragment in properties.get(field, {}).get('rich_text', [])
+              )]
+              if not empty:
+                  return
+              try:
+                  metadata = gateway.request('/book/info', bookId=book_id)
+              except Exception:
+                  print('WeRead metadata request failed for a linked book.')
+                  return
+              values = {
+                  '作者': (metadata.get('author') or '').strip(),
+                  '一句话简介': one_sentence(metadata.get('intro') or ''),
+              }
+              updates = {
+                  field: {'rich_text': [{'type': 'text', 'text': {'content': values[field]}}]}
+                  for field in empty if values[field]
+              }
+              if updates:
+                  notion('PATCH', f"pages/{book['id']}", {'properties': updates})
+                  print('Filled WeRead fields: ' + ', '.join(updates))
+
           def update_book(book):
               global progress_count
               book = notion("GET", f"pages/{book['id']}")
@@ -128,6 +169,8 @@ jobs:
                   source_book = notion('GET', f"pages/{matches[0]['id']}")
                   fragments = source_book['properties'].get('BookId', {}).get('rich_text', [])
                   book_id = ''.join(fragment['plain_text'] for fragment in fragments)
+              if book_id:
+                  fill_book_metadata(book, book_id)
               if book_id and update_progress(book, book_id):
                   progress_count += 1
               if not matches:
