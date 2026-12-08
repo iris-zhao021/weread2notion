@@ -25,6 +25,7 @@ jobs:
           notion-data-source-id: ${{ secrets.NOTION_DATA_SOURCE_ID }}
       - name: Update book detail notes
         env:
+          WEREAD_API_KEY: ${{ secrets.WEREAD_API_KEY }}
           NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
           NOTION_DATA_SOURCE_ID: ${{ secrets.NOTION_DATA_SOURCE_ID }}
           NOTION_READING_LIST_DATA_SOURCE_ID: ${{ secrets.NOTION_READING_LIST_DATA_SOURCE_ID }}
@@ -61,7 +62,39 @@ jobs:
                   raise SystemExit("Notion returned incomplete page content.")
               return result["markdown"]
 
+          from weread2notion.cli import WeReadGatewayClient, calculate_book_str_id, normalize_reading_progress
+
+          def update_progress(book, book_id):
+              try:
+                  reading = gateway.request('/book/getprogress', bookId=book_id).get('book') or {}
+              except Exception:
+                  print('WeRead progress request failed for a linked book.')
+                  return False
+              raw_progress = reading.get('progress')
+              if raw_progress is None:
+                  return False
+              value = normalize_reading_progress(raw_progress)
+              previous = book['properties'].get('微信读书进度', {}).get('number')
+              if previous != value:
+                  notion('PATCH', f"pages/{book['id']}", {
+                      'properties': {'微信读书进度': {'number': value}},
+                  })
+              return True
+
+          gateway = WeReadGatewayClient(os.environ['WEREAD_API_KEY'])
+          try:
+              shelf = gateway.request('/shelf/sync').get('books') or []
+          except Exception:
+              print('WeRead shelf request failed. Progress can still use IDs from synced notes.')
+              shelf = []
+          shelf_ids = {
+              calculate_book_str_id(str(item['bookId'])): str(item['bookId'])
+              for item in shelf if item.get('bookId')
+          }
+          progress_count = 0
+
           def update_book(book):
+              global progress_count
               book = notion("GET", f"pages/{book['id']}")
               link = book["properties"].get("微信读书", {}).get("url")
               if not link:
@@ -75,6 +108,13 @@ jobs:
                   "filter": {"property": "链接", "url": {"equals": link}},
                   "page_size": 2,
               })["results"]
+              book_id = shelf_ids.get(match[1])
+              if book_id is None and len(matches) == 1:
+                  source_book = notion('GET', f"pages/{matches[0]['id']}")
+                  fragments = source_book['properties'].get('BookId', {}).get('rich_text', [])
+                  book_id = ''.join(fragment['plain_text'] for fragment in fragments)
+              if book_id and update_progress(book, book_id):
+                  progress_count += 1
               if not matches:
                   return "skipped"
               if len(matches) != 1:
@@ -122,6 +162,7 @@ jobs:
               if not page["has_more"]:
                   break
               query["start_cursor"] = page["next_cursor"]
+          print("Books with verified progress:", progress_count)
           print("Book detail sync:", counts)
           if counts["failed"]:
               raise SystemExit("One or more book details could not be synced.")
