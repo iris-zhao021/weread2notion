@@ -34,6 +34,8 @@ jobs:
           import json
           import os
           import re
+          from datetime import datetime
+          from zoneinfo import ZoneInfo
           from urllib.error import HTTPError
           from urllib.request import Request, urlopen
 
@@ -62,7 +64,8 @@ jobs:
                   raise SystemExit("Notion returned incomplete page content.")
               return result["markdown"]
 
-          from weread2notion.cli import WeReadGatewayClient, calculate_book_str_id, normalize_reading_progress
+          from weread2notion.cli import WeReadGatewayClient, calculate_book_str_id
+          shanghai = ZoneInfo("Asia/Shanghai")
 
           def update_progress(book, book_id):
               try:
@@ -73,12 +76,24 @@ jobs:
               raw_progress = reading.get('progress')
               if raw_progress is None:
                   return False
-              value = normalize_reading_progress(raw_progress)
-              previous = book['properties'].get('微信读书进度', {}).get('number')
-              if previous != value:
-                  notion('PATCH', f"pages/{book['id']}", {
-                      'properties': {'微信读书进度': {'number': value}},
-                  })
+              progress = int(raw_progress)
+              value = progress / 100
+              properties = book['properties']
+              updates = {}
+              if properties.get('微信读书进度', {}).get('number') != value:
+                  updates['微信读书进度'] = {'number': value}
+              if (reading.get('isStartReading') or progress > 0) and not properties.get('开读日', {}).get('date'):
+                  today = datetime.now(shanghai).date().isoformat()
+                  updates['开读日'] = {'date': {'start': today}}
+              finished_at = reading.get('finishTime')
+              if progress == 100 and finished_at and not properties.get('实际读完日', {}).get('date'):
+                  finished_day = datetime.fromtimestamp(int(finished_at), shanghai).date().isoformat()
+                  updates['实际读完日'] = {'date': {'start': finished_day}}
+              if updates:
+                  notion('PATCH', f"pages/{book['id']}", {'properties': updates})
+              for field in ('开读日', '实际读完日'):
+                  if field in updates:
+                      print(f'Filled {field} for a linked book.')
               return True
 
           gateway = WeReadGatewayClient(os.environ['WEREAD_API_KEY'])
